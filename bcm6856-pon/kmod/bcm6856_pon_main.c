@@ -3746,7 +3746,7 @@ static ssize_t optical_show(struct kobject *kobj,
 	 */
 	n = sysfs_emit(buf,
 		       "present=%u\n"
-		       "part=GN28L97B\n"
+		       "part=%s\n"
 		       "i2c_addr=0x%02x\n"
 		       "calibrated=%u\n"
 		       "temperature_mc=%d\n"
@@ -3775,6 +3775,7 @@ static ssize_t optical_show(struct kobject *kobj,
 		       "p80_status_reg=0x%02x\n"
 		       "critical_alarm=%u\n",
 		       b->present ? 1U : 0U,
+		       bcm6856_pon_bob_cal_name(&b->cal),
 		       b->addr,
 		       b->calibrated ? 1U : 0U,
 		       b->temp_mc,
@@ -4777,7 +4778,8 @@ static int dbg_ddm_raw_show(struct seq_file *s, void *unused)
 	mutex_lock(&pon->lock);
 	(void)bcm6856_pon_bob_poll_ddm(pon);
 
-	seq_printf(s, "GN28L97B I2C0 addr=0x%02x present=%u calibrated=%u cal_src=%s crc=0x%08x\n",
+	seq_printf(s, "%s I2C0 addr=0x%02x present=%u calibrated=%u cal_src=%s crc=0x%08x\n",
+		   bcm6856_pon_bob_cal_name(&pon->bob.cal),
 		   pon->bob.addr, pon->bob.present ? 1U : 0U,
 		   pon->bob.calibrated ? 1U : 0U,
 		   pon->bob.cal.source, pon->bob.cal.active_crc);

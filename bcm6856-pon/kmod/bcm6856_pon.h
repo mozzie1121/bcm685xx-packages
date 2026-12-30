@@ -226,6 +226,18 @@
 #define GN28L97B_CAL_HDR_LEN		20U
 #define GN28L97B_CAL_MAX_RAW		8192U
 
+/*
+ * FiberHome HG5382A3 / UX3361 BOSA (UX3363 laser driver) binary table.
+ * The NVMEM cell is 8 KiB, but only the first 2 KiB carries the vendor
+ * table and its two CRC32-protected regions.
+ */
+#define UX3363_CAL_SIZE			0x800U
+#define UX3363_CAL_PAYLOAD_OFF		0x80U
+#define UX3363_CAL_PAYLOAD_LEN		0x780U
+#define UX3363_CAL_PREFIX_LEN		0x7cU
+#define UX3363_PAGE_SIZE		128U
+#define UX3363_NUM_PAGES		6U
+
 #define GN28L97B_REG_DDM_START		0x60U
 #define GN28L97B_REG_DDM_LEN		22U	/* 0x60..0x75 */
 #define GN28L97B_REG_STATUS		0x6eU
@@ -316,10 +328,17 @@ enum bcm6856_pon_state {
 	PON_STATE_E3,		/* EPON Registered */
 };
 
+enum bcm6856_bob_cal_format {
+	BCM6856_BOB_CAL_NONE = 0,
+	BCM6856_BOB_CAL_GN28L97B,
+	BCM6856_BOB_CAL_UX3363,
+};
+
 struct bcm6856_bob_cal {
 	bool valid;
 	bool primary_valid;
 	bool backup_valid;
+	enum bcm6856_bob_cal_format format;
 	u32 primary_crc;
 	u32 backup_crc;
 	u32 active_crc;
@@ -329,6 +348,7 @@ struct bcm6856_bob_cal {
 	u8 table_81[GN28L97B_PAGE_SIZE];
 	u8 table_82[GN28L97B_PAGE_SIZE];
 	u8 table_83[GN28L97B_PAGE_SIZE];
+	u8 table_84[GN28L97B_PAGE_SIZE];
 };
 
 struct bcm6856_bob_state {
@@ -743,6 +763,7 @@ void bcm6856_pon_resolve_pending_gems_locked(struct bcm6856_pon_dev *pon,
 /* bcm6856_pon_bob.c */
 s32 bcm6856_pon_uw01_to_mdbm(u16 raw_0p1uw);
 int bcm6856_pon_bob_validate_cal_blob(const u8 *raw, size_t raw_len);
+const char *bcm6856_pon_bob_cal_name(const struct bcm6856_bob_cal *cal);
 int bcm6856_pon_bob_load_nvmem_cal(struct bcm6856_pon_dev *pon);
 int bcm6856_pon_bob_init(struct bcm6856_pon_dev *pon);
 void bcm6856_pon_bob_remove(struct bcm6856_pon_dev *pon);

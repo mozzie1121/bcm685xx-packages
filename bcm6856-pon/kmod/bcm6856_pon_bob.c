@@ -16,12 +16,39 @@
 #include <linux/i2c.h>
 #include <linux/jiffies.h>
 #include <linux/log2.h>
+#include <linux/module.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 
 #include "bcm6856_pon.h"
+
+/*
+ * UX3363 hardware programming is deliberately opt-in.  Parsing and format
+ * validation are safe read-only operations, while programming touches the
+ * optical laser driver.  This lets us validate the NVMEM table on hardware
+ * before enabling the vendor register sequence.
+ */
+static bool ux3363_hw_init;
+module_param_named(ux3363_hw_init, ux3363_hw_init, bool, 0644);
+MODULE_PARM_DESC(ux3363_hw_init,
+		 "Program a validated UX3363 BOSA table during probe (default: false)");
+
+const char *bcm6856_pon_bob_cal_name(const struct bcm6856_bob_cal *cal)
+{
+	if (!cal)
+		return "none";
+
+	switch (cal->format) {
+	case BCM6856_BOB_CAL_UX3363:
+		return "UX3363";
+	case BCM6856_BOB_CAL_GN28L97B:
+		return "GN28L97B";
+	default:
+		return "none";
+	}
+}
 
 /*
  * 65-entry lookup table of round(1_000_000 * log10(1 + i / 64.0)) for i=0..64.
@@ -162,6 +189,29 @@ static int parse_hex_byte(const char *s, u8 *out)
 	return 0;
 }
 
+static u32 bob_get_le32(const u8 *p)
+{
+	return (u32)p[0] | ((u32)p[1] << 8) |
+	       ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static bool ux3363_page_sane(const u8 *page)
+{
+	bool non_00 = false, non_ff = false, non_30 = false;
+	int i;
+
+	for (i = 0; i < UX3363_PAGE_SIZE; i++) {
+		non_00 |= page[i] != 0x00;
+		non_ff |= page[i] != 0xff;
+		non_30 |= page[i] != 0x30;
+	}
+	return non_00 && non_ff && non_30;
+}
+
+static int parse_ux3363_cal_blob(const u8 *raw, size_t raw_len,
+				 struct bcm6856_bob_cal *cal,
+				 u32 *crc_out, bool populate_tables);
+
 static int parse_bob_cal_blob(const u8 *raw, size_t raw_len,
 			      struct bcm6856_bob_cal *cal,
 			      u32 *crc_out, bool populate_tables)
@@ -175,7 +225,12 @@ static int parse_bob_cal_blob(const u8 *raw, size_t raw_len,
 	u32 entries = 0;
 	int ret;
 
-	if (!raw || raw_len < GN28L97B_CAL_HDR_LEN + 12)
+	if (!raw)
+		return -EINVAL;
+	if (raw_len >= 14 && !memcmp(raw, "fiberhomebdbob", 14))
+		return parse_ux3363_cal_blob(raw, raw_len, cal, crc_out,
+					     populate_tables);
+	if (raw_len < GN28L97B_CAL_HDR_LEN + 12)
 		return -EINVAL;
 
 	/* Header: "<crc=0xXXXXXXXX>" in bytes 0..15, NUL padding in 16..19 */
@@ -308,6 +363,8 @@ static int parse_bob_cal_blob(const u8 *raw, size_t raw_len,
 			goto fail_clear;
 	}
 
+	if (populate_tables && cal)
+		cal->format = BCM6856_BOB_CAL_GN28L97B;
 	return 0;
 
 fail_clear:
@@ -319,6 +376,69 @@ fail_clear:
 		memset(cal->table_83, 0, sizeof(cal->table_83));
 	}
 	return -EINVAL;
+}
+
+static int parse_ux3363_cal_blob(const u8 *raw, size_t raw_len,
+				 struct bcm6856_bob_cal *cal,
+				 u32 *crc_out, bool populate_tables)
+{
+	const u8 *p_00, *p_80, *p_81, *p_82, *p_83, *p_84;
+	u32 payload_len, payload_crc, prefix_len, prefix_crc;
+	u32 actual_crc, actual_prefix_crc;
+
+	if (!raw || raw_len < UX3363_CAL_SIZE)
+		return -EINVAL;
+	if (memcmp(raw, "fiberhomebdbob", 14))
+		return -EINVAL;
+
+	payload_len = bob_get_le32(raw + 0x70);
+	payload_crc = bob_get_le32(raw + 0x74);
+	prefix_len = bob_get_le32(raw + 0x78);
+	prefix_crc = bob_get_le32(raw + 0x7c);
+	if (payload_len != UX3363_CAL_PAYLOAD_LEN ||
+	    prefix_len != 0x80)
+		return -EINVAL;
+
+	/*
+	 * crc32_le(~0U, ...) returns the raw register state.  FiberHome's
+	 * table stores the standard finalized CRC32, i.e. the complement.
+	 */
+	actual_crc = ~crc32_le(~0U, raw + UX3363_CAL_PAYLOAD_OFF,
+			       UX3363_CAL_PAYLOAD_LEN);
+	actual_prefix_crc = ~crc32_le(~0U, raw, UX3363_CAL_PREFIX_LEN);
+	if (crc_out)
+		*crc_out = actual_crc;
+	if (actual_crc != payload_crc || actual_prefix_crc != prefix_crc)
+		return -EBADMSG;
+
+	/*
+	 * Vendor i2c_debug maps six 128-byte logical register pages into the
+	 * first 0x500 bytes after its metadata header.  Page 0x84 intentionally
+	 * precedes page 0x83 in the blob.
+	 */
+	p_00 = raw + 0x180;
+	p_80 = raw + 0x280;
+	p_81 = raw + 0x300;
+	p_82 = raw + 0x380;
+	p_84 = raw + 0x400;
+	p_83 = raw + 0x480;
+
+	if (!ux3363_page_sane(p_00) || !ux3363_page_sane(p_80) ||
+	    !ux3363_page_sane(p_81) || !ux3363_page_sane(p_82) ||
+	    !ux3363_page_sane(p_83) || !ux3363_page_sane(p_84))
+		return -EINVAL;
+
+	if (populate_tables && cal) {
+		memcpy(cal->table_00, p_00, UX3363_PAGE_SIZE);
+		memcpy(cal->table_80, p_80, UX3363_PAGE_SIZE);
+		memcpy(cal->table_81, p_81, UX3363_PAGE_SIZE);
+		memcpy(cal->table_82, p_82, UX3363_PAGE_SIZE);
+		memcpy(cal->table_84, p_84, UX3363_PAGE_SIZE);
+		memcpy(cal->table_83, p_83, UX3363_PAGE_SIZE);
+		cal->format = BCM6856_BOB_CAL_UX3363;
+	}
+
+	return 0;
 }
 
 int bcm6856_pon_bob_validate_cal_blob(const u8 *raw, size_t raw_len)
@@ -412,7 +532,8 @@ int bcm6856_pon_bob_load_nvmem_cal(struct bcm6856_pon_dev *pon)
 			"NO valid bosa_calibration found in NVMEM; laser TX permanently blocked\n");
 	else
 		dev_info(pon->dev,
-			 "verified GN28L97B NVMEM calibration (%s, crc=0x%08x, backup=%s)\n",
+			 "verified %s NVMEM calibration (%s, crc=0x%08x, backup=%s)\n",
+			 bcm6856_pon_bob_cal_name(cal),
 			 cal->source, cal->active_crc,
 			 cal->backup_valid ? "ok" : "invalid");
 
@@ -449,8 +570,27 @@ void bcm6856_pon_bob_force_laser_off(struct bcm6856_pon_dev *pon)
 		gpiod_set_value_cansleep(pon->tx_power_gpio, 0);
 	pon->bob.tx_power_gpio_val = false;
 
-	/* 2. GN28L97B I2C Soft TX Disable (A2h[0x6E] |= 0x40) + Rogue Inhibit (0x80:0x82 |= 0x04) */
-	if (pon->bob.adap) {
+	/*
+	 * 2. Driver-specific I2C soft TX disable.  Before the table format is
+	 * known, do not send any guessed command to the optical part; GPIO12
+	 * and WAN_TOP laser_oe above already provide physical shutdown.
+	 */
+	if (pon->bob.adap && pon->bob.cal.format == BCM6856_BOB_CAL_UX3363) {
+		/* UX3363: A2h[0x6E] |= 0x40, master switch is the vendor page 0. */
+		if (!bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x00) &&
+		    !bob_i2c_read_u8(pon, GN28L97B_REG_STATUS, &v)) {
+			if (!(v & GN28L97B_STATUS_SOFT_TX_DIS)) {
+				u8 nv = v | GN28L97B_STATUS_SOFT_TX_DIS;
+
+				if (!bob_i2c_write_u8(pon, GN28L97B_REG_STATUS, nv))
+					v = nv;
+			}
+			pon->bob.status_reg = v;
+			pon->bob.soft_tx_disable =
+				!!(v & GN28L97B_STATUS_SOFT_TX_DIS);
+		}
+	} else if (pon->bob.adap &&
+		   pon->bob.cal.format == BCM6856_BOB_CAL_GN28L97B) {
 		(void)bob_write_runtime_password(pon);
 
 		if (!bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x00) &&
@@ -788,15 +928,38 @@ int bcm6856_pon_bob_set_tx_allow(struct bcm6856_pon_dev *pon, bool allow)
 	/*
 	 * Safe Release Order (ponmac_spec_serdes.md §6.3):
 	 *   1. Hand LBE to MAC (FORCE_LBE = 0x0) -> enable MISC_3.laser_oe = 1
-	 *   2. Unlock GN28L97B runtime password & arm hardware rogue-ONU latch
-	 *   3. Clear GN28L97B Soft TX Disable (A2h[0x6E] &= ~0x40)
-	 *   4. Assert hardware TX power rail GPIO 12 = 1
+	 *   2. Unlock the optical driver and clear Soft TX Disable
+	 *   3. Assert the board TX power rail (GPIO 9 on HG5382A3)
 	 */
 	bcm6856_pon_serdes_set_laser_oe(pon, true);
 	if (!bcm6856_pon_serdes_get_laser_oe(pon)) {
 		reason = "serdes_oe_blocked";
 		ret = -EPERM;
 		goto fail_off;
+	}
+
+	/*
+	 * FiberHome UX3363 needs no GN28L97B runtime password and its page
+	 * 0x80 rogue-latch field is not compatible with the GN register map.
+	 * Stock rcS2/i2c_debug already completed the page 0x84 table upload
+	 * and the page 0x80/0xA4 0x12 -> 0x02 commit during calibration
+	 * initialization.  TX release is therefore the board power rail plus
+	 * clearing soft TX disable in page 0x00/0x6E.  Hardware reports bit 7
+	 * as 0xC2 while bit 6 is asserted and clears it automatically when
+	 * bit 6 is released (verified against a powered-off BOSA).
+	 */
+	if (pon->bob.cal.format == BCM6856_BOB_CAL_UX3363) {
+		ret = bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x00);
+		if (ret)
+			goto fail_off;
+		ret = bob_i2c_read_u8(pon, GN28L97B_REG_STATUS, &v);
+		if (ret)
+			goto fail_off;
+		ret = bob_i2c_write_u8(pon, GN28L97B_REG_STATUS,
+				       v & ~GN28L97B_STATUS_SOFT_TX_DIS);
+		if (ret)
+			goto fail_off;
+		goto enable_tx_power;
 	}
 
 	ret = bob_write_runtime_password(pon);
@@ -825,6 +988,7 @@ int bcm6856_pon_bob_set_tx_allow(struct bcm6856_pon_dev *pon, bool allow)
 	if (ret)
 		goto fail_off;
 
+enable_tx_power:
 	if (pon->tx_power_gpio)
 		gpiod_set_value_cansleep(pon->tx_power_gpio, 1);
 
@@ -940,6 +1104,166 @@ static int bob_write_page_8b_chunks(struct bcm6856_pon_dev *pon, u8 page,
 	return 0;
 }
 
+static int ux3363_write_page_bytes(struct bcm6856_pon_dev *pon, u8 page,
+				   const u8 *table, u8 first_reg, u8 last_reg,
+				   bool skip_84_holes)
+{
+	u8 reg;
+	int ret;
+
+	ret = bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, page);
+	if (ret)
+		return ret;
+
+	for (reg = first_reg; ; reg++) {
+		bool low_page = reg < 0x80;
+		u8 value = table[low_page ? reg : reg - 0x80];
+
+		if (skip_84_holes &&
+		    (reg == 0xd4 || reg == 0xd5 ||
+		     reg == 0xde || reg == 0xdf))
+			goto next;
+
+		ret = bob_i2c_write_u8(pon, reg, value);
+		if (ret) {
+			dev_err(pon->dev,
+				"UX3363 page 0x%02x reg 0x%02x write failed: %d\n",
+				page, reg, ret);
+			return ret;
+		}
+next:
+		if (reg == last_reg)
+			break;
+	}
+	return 0;
+}
+
+/*
+ * FiberHome UX3363 table programming sequence, reconstructed from the stock
+ * HG5382A3 i2c_debug initopt + rcS2 startup sequence and verified against
+ * the captured 665-operation reference trace.
+ */
+static int ux3363_program_calibration_tables(struct bcm6856_pon_dev *pon)
+{
+	static const u8 reset_seq[5] = { 0x4a, 0x36, 0x58, 0x6e, 0x7b };
+	u8 v, post;
+	int i, ret;
+
+	/*
+	 * Stock rcS2 sends five separate one-byte I2C writes to 0x7B..0x7F.
+	 * Preserve transaction boundaries; do not merge these into a burst.
+	 */
+	for (i = 0; i < ARRAY_SIZE(reset_seq); i++) {
+		ret = bob_i2c_write_u8(pon,
+				       (u8)(GN28L97B_REG_PASSWD + i),
+				       reset_seq[i]);
+		if (ret)
+			return ret;
+		msleep(10);
+	}
+	msleep(1000);
+
+	/* i2c_debug initopt first selects page 0x80 and reads 0xB7. */
+	ret = bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x80);
+	if (ret) {
+		dev_err(pon->dev,
+			"UX3363 post-reset page 0x80 select failed: %d\n", ret);
+		return ret;
+	}
+	ret = bob_i2c_read_u8(pon, 0xb7, &v);
+	if (ret) {
+		dev_err(pon->dev,
+			"UX3363 post-reset page 0x80 reg 0xb7 read failed: %d\n",
+			ret);
+		return ret;
+	}
+	/*
+	 * Vendor initopt does not proceed directly to the EPROM-style table
+	 * upload.  It first requires bit 0 of page 0x80/0xB7 to be set and
+	 * waits 10 ms after changing that bit.  A stock device reads 0x00
+	 * here; skipping this step leaves the table interface unavailable
+	 * and the second byte of the page 0x81 upload is NAKed.
+	 */
+	if (!(v & 0x01)) {
+		ret = bob_i2c_write_u8(pon, 0xb7, v | 0x01);
+		if (ret) {
+			dev_err(pon->dev,
+				"UX3363 page 0x80 reg 0xb7 enable failed: %d\n",
+				ret);
+			return ret;
+		}
+		msleep(10);
+	}
+
+	/* Pages 0x81..0x84, then page 0x00 and finally page 0x80. */
+	ret = ux3363_write_page_bytes(pon, 0x81, pon->bob.cal.table_81,
+				      0x80, 0xe8, false);
+	if (ret)
+		return ret;
+	ret = ux3363_write_page_bytes(pon, 0x82, pon->bob.cal.table_82,
+				      0x80, 0xe8, false);
+	if (ret)
+		return ret;
+	ret = ux3363_write_page_bytes(pon, 0x83, pon->bob.cal.table_83,
+				      0x80, 0xe8, false);
+	if (ret)
+		return ret;
+	ret = ux3363_write_page_bytes(pon, 0x84, pon->bob.cal.table_84,
+				      0x80, 0xea, true);
+	if (ret)
+		return ret;
+	ret = ux3363_write_page_bytes(pon, 0x00, pon->bob.cal.table_00,
+				      0x00, 0x7a, false);
+	if (ret)
+		return ret;
+	ret = ux3363_write_page_bytes(pon, 0x80, pon->bob.cal.table_80,
+				      0x80, 0xee, false);
+	if (ret)
+		return ret;
+
+	/*
+	 * Vendor initopt read-modify-write: preserve the value read back and
+	 * force Soft TX Disable.  Never hard-code the simulator's 0xff/0x42.
+	 */
+	ret = bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x00);
+	if (ret)
+		return ret;
+	ret = bob_i2c_read_u8(pon, GN28L97B_REG_STATUS, &v);
+	if (ret)
+		return ret;
+	ret = bob_i2c_write_u8(pon, GN28L97B_REG_STATUS,
+			       v | GN28L97B_STATUS_SOFT_TX_DIS);
+	if (ret)
+		return ret;
+
+	/*
+	 * Stock rcS2 post-init tune: page 0x80, read A4, write 0x12 then 0x02.
+	 * Keep the read as part of the sequence even though its value is ignored.
+	 */
+	ret = bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x80);
+	if (ret)
+		return ret;
+	ret = bob_i2c_read_u8(pon, 0xa4, &post);
+	if (ret)
+		return ret;
+	ret = bob_i2c_write_u8(pon, 0xa4, 0x12);
+	if (ret)
+		return ret;
+	ret = bob_i2c_write_u8(pon, 0xa4, 0x02);
+	if (ret)
+		return ret;
+
+	/* Leave the device on the global page with TX disabled. */
+	ret = bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x00);
+	if (ret)
+		return ret;
+	ret = bob_i2c_read_u8(pon, GN28L97B_REG_STATUS, &v);
+	if (ret)
+		return ret;
+	return bob_i2c_write_u8(pon, GN28L97B_REG_STATUS,
+				v | GN28L97B_STATUS_SOFT_TX_DIS);
+}
+
 static int bob_program_calibration_tables(struct bcm6856_pon_dev *pon)
 {
 	static const u8 soft_reset_seq[5] = { 0x5d, 0x2c, 0x6a, 0xc9, 0x8b };
@@ -950,6 +1274,8 @@ static int bob_program_calibration_tables(struct bcm6856_pon_dev *pon)
 
 	if (!pon->bob.cal.valid)
 		return -EINVAL;
+	if (pon->bob.cal.format == BCM6856_BOB_CAL_UX3363)
+		return ux3363_program_calibration_tables(pon);
 
 	/* Prepare eye-safe modified copies of page 0x00 and page 0x80 */
 	memcpy(page0, pon->bob.cal.table_00, sizeof(page0));
@@ -1131,22 +1457,31 @@ int bcm6856_pon_bob_init(struct bcm6856_pon_dev *pon)
 		return ret;
 	}
 
-	/* Program GN28L97B only if NVMEM cal is valid and chip is uncalibrated */
+	/* Program the validated BoB format unless the UX3363 hardware gate is off. */
 	if (pon->bob.cal.valid) {
-		if (bob_is_already_calibrated(pon)) {
+		const char *cal_name = bcm6856_pon_bob_cal_name(&pon->bob.cal);
+
+		if (pon->bob.cal.format == BCM6856_BOB_CAL_UX3363 &&
+		    !ux3363_hw_init) {
+			dev_info(pon->dev,
+				 "UX3363 calibration parsed and CRC-verified; hardware programming disabled (ux3363_hw_init=0, laser OFF)\n");
+		} else if (pon->bob.cal.format != BCM6856_BOB_CAL_UX3363 &&
+			   bob_is_already_calibrated(pon)) {
 			pon->bob.calibrated = true;
 			dev_info(pon->dev,
-				 "GN28L97B already calibrated (temp=%d mC vcc=%u uV); skipping reset\n",
+				 "%s already calibrated (temp=%d mC vcc=%u uV); skipping reset\n",
+				 cal_name,
 				 pon->bob.temp_mc, pon->bob.vcc_uv);
 		} else {
 			dev_info(pon->dev,
-				 "initializing GN28L97B from NVMEM '%s' calibration (crc=0x%08x)\n",
+				 "initializing %s from NVMEM '%s' calibration (crc=0x%08x)\n",
+				 cal_name,
 				 pon->bob.cal.source, pon->bob.cal.active_crc);
 			ret = bob_program_calibration_tables(pon);
 			if (ret) {
 				dev_err(pon->dev,
-					"GN28L97B calibration upload failed: %d\n",
-					ret);
+					"%s calibration upload failed: %d\n",
+					cal_name, ret);
 			} else {
 				/* Enforce laser OFF again immediately after commit */
 				bcm6856_pon_bob_force_laser_off(pon);
@@ -1154,12 +1489,14 @@ int bcm6856_pon_bob_init(struct bcm6856_pon_dev *pon)
 				    bob_ddm_sane(&pon->bob)) {
 					pon->bob.calibrated = true;
 					dev_info(pon->dev,
-						 "GN28L97B calibrated & DDM verified (temp=%d mC vcc=%u uV, laser OFF)\n",
+						 "%s calibrated & DDM verified (temp=%d mC vcc=%u uV, laser OFF)\n",
+						 cal_name,
 						 pon->bob.temp_mc,
 						 pon->bob.vcc_uv);
 				} else {
 					dev_warn(pon->dev,
-						 "GN28L97B post-cal DDM check out of range (temp=%d mC vcc=%u uV)\n",
+						 "%s post-cal DDM check out of range (temp=%d mC vcc=%u uV)\n",
+						 cal_name,
 						 pon->bob.temp_mc,
 						 pon->bob.vcc_uv);
 				}
